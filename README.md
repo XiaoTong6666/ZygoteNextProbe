@@ -93,11 +93,44 @@ ADB: /data/adb/modules/meta-overlayfs/mnt [ext4; root=/; source=/dev/block/loop5
 - `AParcel_writeString`
 
 AIDL 的 `getResult()` 是 transaction code 1。回复内容按 Binder Java 客户端预期写成
-`NO_EXCEPTION` 的 `int32`，后跟一个 `String`。传输格式为：
+`NO_EXCEPTION` 的 `int32`，后跟一个 `String`。传输格式为 17 个 TAB 分隔字段；证据
+字段内部使用 ` || `，不能再按 `|` 拆分：
 
 ```text
-pid|isolated|mntNsSelf|mntNsInit|proc1Readable|mntNsZygoteNext|zygoteNext|selfPropagation|zygoteNextProps|rootMarkers
+pid<TAB>ppid<TAB>uid<TAB>gid<TAB>comm<TAB>isolated<TAB>mntNsSelf<TAB>mntNsInit<TAB>
+proc1Readable<TAB>mntNsZygoteNext<TAB>zygoteNext<TAB>selfPropagation<TAB>zygoteNextProps<TAB>
+rootMarkers<TAB>mountTableSummary<TAB>pathEvidence<TAB>artifactEvidence
 ```
+
+`mountTableSummary` 会报告 mount 数量、root/min/max ID、gap 数量、最大 gap、重复 ID
+和相邻 ID 数量。mount ID 由内核全局分配，gap 只能作为 supporting evidence，不能单独
+证明 KernelSU hide 或 mountinfo 伪造。
+
+`pathEvidence` 对 `/system/bin`、`/system/lib64`、`/vendor/bin`、ART `dex2oat` 和
+mountinfo 中命中的可疑挂载点做最长匹配，并比较 mountinfo 的 device/mount ID 与
+`statx`。`artifactEvidence` 额外观察 LSPosed、Zygisk、KernelSU、Magisk、模块目录和
+dex2oat 路径。isolated SELinux domain 对这些路径返回 `EACCES=13` 很常见；这只能记录
+访问控制结果，不能直接判定路径不存在或已被隐藏。
+
+## WebView 对照
+
+主界面还加载一个最小 WebView，触发 WebView multiprocess renderer。该 renderer 通常
+由 `webview_zygote` 的 child zygote 路径启动，不是 `zygote_next` native service 路径。
+APK 内部会尝试搜索 `sandboxed_process`；由于它使用独立 isolated UID，普通 app 通常
+不能读取其 `/proc/<pid>`，所以 UI 可能显示 `UNREADABLE`。这不是失败，而是权限边界。
+
+在 API 37 emulator 上用 root-side `/proc` 对照得到：
+
+```text
+webview_zygote       pid=1196   uid=1053    mnt:[4026533062]  root master:1
+WebView sandbox      pid=19598  ppid=1196  uid=99012   mnt:[4026533062]  root master:1
+zygote_next child    pid=19640  ppid=595   uid=99013   mnt:[4026531841]  root shared:1
+```
+
+WebView child 与 `webview_zygote` 共享 mount namespace，且能看到测试设备上的
+`/data/adb/modules/meta-overlayfs/mnt`。这个对照证明 WebView zygote 和
+`zygote_next` 是两条不同的进程孵化路径；不要把 WebView 的 `master:1` 当成
+`zygote_next` 的结果，也不要因为 WebView child 访问失败就判定 mount 被隐藏。
 
 isolated uid 通常会被 `ptrace_may_access` 阻止读取 `/proc/1`，所以
 `mntNsInit=0`、`proc1Readable=false` 是正常现象。`shared:N`/`master:N` 是传播信号，

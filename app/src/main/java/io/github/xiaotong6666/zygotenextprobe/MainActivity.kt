@@ -13,10 +13,18 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.ScrollView
 import android.widget.TextView
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.os.Handler
+import android.os.Looper
+import android.widget.FrameLayout
+import android.view.View
 
 class MainActivity : Activity() {
 
     private lateinit var reportView: TextView
+    private var webViewObservation: ProcessMountObservation? = null
+    private val observationHandler = Handler(Looper.getMainLooper())
     private val mainResult: ProbeResult = ProbeResult.probe()
 
     private val connection: ServiceConnection = object : ServiceConnection {
@@ -27,6 +35,7 @@ class MainActivity : Activity() {
                 val raw = server.getResult()
                 Log.i(TAG, "getResult raw=[$raw]")
                 val parsed = ProbeResult.parse(raw)
+                lastIsolatedResult = parsed
                 Log.i(TAG, "parsed=$parsed")
                 val report = buildReport(parsed)
                 Log.i(TAG, "report:\n$report")
@@ -63,8 +72,16 @@ class MainActivity : Activity() {
 
         sb.append("== PROCESSES ==\n")
         sb.append("main process      pid=").append(mainResult.pid)
+            .append(" ppid=").append(mainResult.parentPid)
+            .append(" uid=").append(mainResult.uid)
+            .append(" gid=").append(mainResult.gid)
+            .append(" comm=").append(mainResult.comm)
             .append(" isolated=").append(mainResult.isolated).append('\n')
         sb.append("isolated process  pid=").append(isolated.pid)
+            .append(" ppid=").append(isolated.parentPid)
+            .append(" uid=").append(isolated.uid)
+            .append(" gid=").append(isolated.gid)
+            .append(" comm=").append(isolated.comm)
             .append(" isolated=").append(isolated.isolated).append('\n')
         sb.append('\n')
 
@@ -94,6 +111,49 @@ class MainActivity : Activity() {
         sb.append("self      ").append(describePropagation(mainResult.selfPropagation)).append('\n')
         sb.append("isolated  ").append(describePropagation(isolated.selfPropagation)).append('\n')
         sb.append('\n')
+
+        sb.append("== MOUNT TABLE SUMMARY ==\n")
+        sb.append("self      ").append(mainResult.mountTableSummary).append('\n')
+        sb.append("isolated  ").append(isolated.mountTableSummary).append('\n')
+        sb.append('\n')
+
+        sb.append("== PATH CROSS-CHECK (mountinfo vs stat/statx) ==\n")
+        sb.append("self      ").append(mainResult.pathEvidence).append('\n')
+        sb.append("isolated  ").append(isolated.pathEvidence).append('\n')
+        sb.append('\n')
+
+        sb.append("== ARTIFACT FILE / STATX OBSERVATION ==\n")
+        sb.append("self      ").append(mainResult.artifactEvidence).append('\n')
+        sb.append("isolated  ").append(isolated.artifactEvidence).append('\n')
+        sb.append('\n')
+
+        sb.append("== WEBVIEW ZYGOTE CHILD (best effort) ==\n")
+        val webView = webViewObservation
+        if (webView == null) {
+            sb.append("not observed yet; multiprocess WebView must create a renderer child\n")
+        } else if (!webView.readable) {
+            sb.append("pid=${webView.pid} comm=${webView.comm} UNREADABLE: ${webView.error}\n")
+        } else {
+            sb.append("pid=${webView.pid} ppid=${webView.parentPid} uid=${webView.uid} comm=${webView.comm}\n")
+            sb.append("namespace=mnt:[${webView.namespaceInode}] propagation=")
+                .append(webView.rootPropagation.ifEmpty { "(none)" }).append('\n')
+            sb.append("mounts=").append(webView.mountTableSummary).append('\n')
+            sb.append("comparison: WebView zygote child uses Process.ZYGOTE_PROCESS and is " +
+                "separate from the nativeService/zygote_next child; compare namespace and " +
+                "root propagation, not raw PID or global mount-ID continuity.\n")
+        }
+        sb.append('\n')
+
+        val isolatedHasMountGaps = isolated.mountTableSummary.contains("gaps=") &&
+            !isolated.mountTableSummary.contains("gaps=0")
+        val mainHasMountGaps = mainResult.mountTableSummary.contains("gaps=") &&
+            !mainResult.mountTableSummary.contains("gaps=0")
+        if (isolatedHasMountGaps || mainHasMountGaps) {
+            sb.append("MOUNT ID GAPS: gaps in the global mount-ID range are shown as supporting " +
+                "evidence only. Linux mount IDs are globally allocated and can contain gaps " +
+                "from unrelated mounts, removed mounts, or namespace history; this is not a " +
+                "standalone hide verdict.\n")
+        }
 
         sb.append("== ROOT MARKERS IN OWN MOUNTINFO ==\n")
         sb.append("main process view (untrusted_app, private slave ns):\n  ")
@@ -176,6 +236,20 @@ class MainActivity : Activity() {
                 "(isolated, scanned via /proc/self/mountinfo): ")
                 .append(isolated.rootMarkers).append('\n')
         }
+        if (isolated.pathEvidence.contains("mountIdMismatch=true") ||
+            isolated.pathEvidence.contains("deviceMismatch=true")
+        ) {
+            sb.append("PROC VIEW MISMATCH: dex2oat resolves to a different mount than the visible " +
+                "/proc/self/mountinfo record. This suggests mountinfo filtering or a bind-mount " +
+                "overlay hidden from procfs output.\n")
+        }
+        if (isolated.artifactEvidence.contains("statxErr=13") ||
+            isolated.artifactEvidence.contains("errno=13")
+        ) {
+            sb.append("ARTIFACT ACCESS DENIED: isolated SELinux/DAC policy denied one or more " +
+                "artifact stat operations. This is an observation, not proof that the path is " +
+                "hidden.\n")
+        }
         return sb.toString()
     }
 
@@ -212,7 +286,19 @@ class MainActivity : Activity() {
             )
         }
         setText("INFO: Waiting for isolated service...")
-        setContentView(reportScroller)
+        val root = FrameLayout(this)
+        root.addView(reportScroller, FrameLayout.LayoutParams(-1, -1))
+        val webView = WebView(this).apply {
+            visibility = View.INVISIBLE
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) {
+                    pollWebViewChild(0)
+                }
+            }
+            loadDataWithBaseURL(null, "<html><body>zygote probe</body></html>", "text/html", "UTF-8", null)
+        }
+        root.addView(webView, FrameLayout.LayoutParams(1, 1))
+        setContentView(root)
         try {
             val bound = bindIsolatedService(
                 Intent(this, ZygoteNextProbeService::class.java),
@@ -230,6 +316,24 @@ class MainActivity : Activity() {
             unbindService(connection)
         }
     }
+
+    private fun pollWebViewChild(attempt: Int) {
+        val observation = ProcessMountObservation.findWebViewChild()
+        if (observation != null) {
+            webViewObservation = observation
+            lastIsolatedResult?.let { setText(buildReport(it)) }
+        } else if (attempt < 20) {
+            observationHandler.postDelayed({ pollWebViewChild(attempt + 1) }, 250L)
+        } else {
+            webViewObservation = ProcessMountObservation.unreadable(
+                label = "webview-child",
+                error = "WebView renderer was created, but this app cannot enumerate/read the isolated sandbox child. Use root-side /proc/<pid> comparison.",
+            )
+            lastIsolatedResult?.let { setText(buildReport(it)) }
+        }
+    }
+
+    private var lastIsolatedResult: ProbeResult? = null
 
     companion object {
         private const val TAG = "ZygoteNextProbe"
